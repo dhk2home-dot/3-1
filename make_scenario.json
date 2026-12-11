@@ -1,0 +1,280 @@
+{
+  "format": "make-scenario-spec",
+  "format_version": 1,
+  "name": "AI 공모전 자동 수집 및 Discord 알림 Agent",
+  "description": "매일 AI 공모전 후보를 검색하고 공식 공고를 확인·요약한 뒤, Google Sheets 중복 확인을 통과한 신규 공모전만 저장하고 Discord로 알립니다.",
+  "timezone": "Asia/Seoul",
+  "schedule": {
+    "type": "daily",
+    "time": "09:00"
+  },
+  "configuration": {
+    "search_feed_url": "https://news.google.com/rss/search?q=AI+%EA%B3%B5%EB%AA%A8%EC%A0%84+OR+%EC%9D%B8%EA%B3%B5%EC%A7%80%EB%8A%A5+%EA%B3%B5%EB%AA%A8%EC%A0%84&hl=ko&gl=KR&ceid=KR:ko",
+    "openai_model": "gpt-4o-mini",
+    "google_spreadsheet_id": "REPLACE_WITH_SPREADSHEET_ID",
+    "google_sheet_name": "공모전",
+    "google_sheet_columns": [
+      "공식 공고 URL",
+      "공모전명",
+      "주최기관",
+      "모집 대상",
+      "접수 시작일",
+      "접수 마감일",
+      "시상 내역",
+      "공모전 소개",
+      "수집일"
+    ],
+    "discord_webhook_url": "REPLACE_WITH_DISCORD_WEBHOOK_URL"
+  },
+  "connections": {
+    "openai": {
+      "type": "Make HTTP connection",
+      "secret": "Configure an OpenAI API key in Make; do not store it in this file."
+    },
+    "google_sheets": {
+      "type": "Google Sheets OAuth connection",
+      "secret": "Authorize the Google account that can access the target spreadsheet."
+    },
+    "discord": {
+      "type": "Discord webhook",
+      "secret": "Create a webhook for the destination channel and set discord_webhook_url."
+    }
+  },
+  "data_store": {
+    "name": "AI 공모전",
+    "key": "official_announcement_url",
+    "dedupe_policy": "Normalize the official announcement URL and check it against the Google Sheets column '공식 공고 URL' before adding or notifying."
+  },
+  "layout": {
+    "coordinate_unit": "px",
+    "flow_direction": "left_to_right",
+    "overlap_policy": "Module rectangles must not intersect.",
+    "positions": {
+      "watch_feed": {
+        "x": 0,
+        "y": 0,
+        "width": 260,
+        "height": 160
+      },
+      "analyze_and_verify": {
+        "x": 360,
+        "y": 0,
+        "width": 300,
+        "height": 260
+      },
+      "filter_verified_contest": {
+        "x": 720,
+        "y": 0,
+        "width": 280,
+        "height": 160
+      },
+      "search_existing_contest": {
+        "x": 1080,
+        "y": 0,
+        "width": 300,
+        "height": 200
+      },
+      "filter_new_contest": {
+        "x": 1440,
+        "y": 0,
+        "width": 260,
+        "height": 160
+      },
+      "add_to_google_sheets": {
+        "x": 1800,
+        "y": 0,
+        "width": 320,
+        "height": 260
+      },
+      "notify_discord": {
+        "x": 2160,
+        "y": 0,
+        "width": 300,
+        "height": 220
+      }
+    }
+  },
+  "modules": [
+    {
+      "id": "watch_feed",
+      "app": "RSS",
+      "action": "Watch feed items",
+      "input": {
+        "url": "{{configuration.search_feed_url}}",
+        "since_last_run": true
+      },
+      "output": [
+        "title",
+        "description",
+        "url",
+        "published_at"
+      ]
+    },
+    {
+      "id": "analyze_and_verify",
+      "app": "HTTP",
+      "action": "Make a request",
+      "input": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "{{connections.openai}}",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "model": "{{configuration.openai_model}}",
+          "response_format": {
+            "type": "json_object"
+          },
+          "messages": [
+            {
+              "role": "system",
+              "content": "한국의 AI 관련 공모전 후보를 검토합니다. 제공된 후보 정보만으로 사실을 추측하지 말고, 공식 주최·주관 기관의 모집 공고인지 확인하세요. 공식 공고 원문 URL을 확인할 수 없거나 AI 공모전이 아니면 eligible을 false로 반환하세요. 공식 공고에서 확인 가능한 정보만 추출하고 소개는 한국어로 간결히 요약하세요. 알 수 없는 값은 빈 문자열로 둡니다. 응답은 지정된 JSON 필드만 포함해야 합니다."
+            },
+            {
+              "role": "user",
+              "content": "후보 제목: {{watch_feed.title}}\n후보 설명: {{watch_feed.description}}\n후보 링크: {{watch_feed.url}}\n게시일: {{watch_feed.published_at}}\n\nJSON 필드: eligible (boolean), official_announcement_url (string), contest_name (string), organizer (string), eligibility (string), application_start (string), application_deadline (string), awards (string), summary (string)"
+            }
+          ]
+        },
+        "parse_response": true
+      },
+      "output": [
+        "eligible",
+        "official_announcement_url",
+        "contest_name",
+        "organizer",
+        "eligibility",
+        "application_start",
+        "application_deadline",
+        "awards",
+        "summary"
+      ]
+    },
+    {
+      "id": "filter_verified_contest",
+      "app": "Flow Control",
+      "action": "Filter",
+      "condition": {
+        "and": [
+          {
+            "left": "{{analyze_and_verify.eligible}}",
+            "operator": "equal",
+            "right": true
+          },
+          {
+            "left": "{{analyze_and_verify.official_announcement_url}}",
+            "operator": "is_not_empty"
+          },
+          {
+            "left": "{{analyze_and_verify.contest_name}}",
+            "operator": "is_not_empty"
+          }
+        ]
+      }
+    },
+    {
+      "id": "search_existing_contest",
+      "app": "Google Sheets",
+      "action": "Search Rows",
+      "connection": "{{connections.google_sheets}}",
+      "input": {
+        "spreadsheet_id": "{{configuration.google_spreadsheet_id}}",
+        "sheet_name": "{{configuration.google_sheet_name}}",
+        "search_column": "공식 공고 URL",
+        "search_value": "{{analyze_and_verify.official_announcement_url}}",
+        "match": "exact",
+        "maximum_results": 1,
+        "continue_if_no_rows_found": true
+      }
+    },
+    {
+      "id": "filter_new_contest",
+      "app": "Flow Control",
+      "action": "Filter",
+      "condition": {
+        "left": "{{search_existing_contest.row_number}}",
+        "operator": "is_empty"
+      }
+    },
+    {
+      "id": "add_to_google_sheets",
+      "app": "Google Sheets",
+      "action": "Add a Row",
+      "connection": "{{connections.google_sheets}}",
+      "input": {
+        "spreadsheet_id": "{{configuration.google_spreadsheet_id}}",
+        "sheet_name": "{{configuration.google_sheet_name}}",
+        "values": {
+          "공식 공고 URL": "{{analyze_and_verify.official_announcement_url}}",
+          "공모전명": "{{analyze_and_verify.contest_name}}",
+          "주최기관": "{{analyze_and_verify.organizer}}",
+          "모집 대상": "{{analyze_and_verify.eligibility}}",
+          "접수 시작일": "{{analyze_and_verify.application_start}}",
+          "접수 마감일": "{{analyze_and_verify.application_deadline}}",
+          "시상 내역": "{{analyze_and_verify.awards}}",
+          "공모전 소개": "{{analyze_and_verify.summary}}",
+          "수집일": "{{now; YYYY-MM-DD}}"
+        }
+      }
+    },
+    {
+      "id": "notify_discord",
+      "app": "HTTP",
+      "action": "Make a request",
+      "input": {
+        "method": "POST",
+        "url": "{{configuration.discord_webhook_url}}",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "content": "📢 **새 AI 공모전을 찾았어요!**\n\n**공모전명:** {{analyze_and_verify.contest_name}}\n**주최기관:** {{analyze_and_verify.organizer}}\n**모집 대상:** {{analyze_and_verify.eligibility}}\n**접수 기간:** {{analyze_and_verify.application_start}} ~ {{analyze_and_verify.application_deadline}}\n**시상 내역:** {{analyze_and_verify.awards}}\n**공모전 소개:** {{analyze_and_verify.summary}}\n**공식 공고:** {{analyze_and_verify.official_announcement_url}}"
+        },
+        "parse_response": true
+      }
+    }
+  ],
+  "routes": [
+    {
+      "from": "watch_feed",
+      "to": "analyze_and_verify"
+    },
+    {
+      "from": "analyze_and_verify",
+      "to": "filter_verified_contest"
+    },
+    {
+      "from": "filter_verified_contest",
+      "to": "search_existing_contest",
+      "when": "filter_passes"
+    },
+    {
+      "from": "search_existing_contest",
+      "to": "filter_new_contest"
+    },
+    {
+      "from": "filter_new_contest",
+      "to": "add_to_google_sheets",
+      "when": "filter_passes"
+    },
+    {
+      "from": "add_to_google_sheets",
+      "to": "notify_discord"
+    }
+  ],
+  "setup_checklist": [
+    "Google Sheets에 configuration.google_sheet_columns 순서대로 헤더 행을 만듭니다.",
+    "Make에서 OpenAI API 키와 Google Sheets OAuth 연결을 설정합니다.",
+    "Discord 대상 채널에서 webhook을 만들고 discord_webhook_url을 설정합니다.",
+    "REPLACE_WITH_SPREADSHEET_ID를 실제 스프레드시트 ID로 바꿉니다.",
+    "검색 피드는 후보 발견용입니다. AI 분석 단계에서 공식 공고 URL을 확인하고, 확인 불가한 후보는 제외하도록 구성합니다.",
+    "Make에서 Google Sheets 검색 결과가 0건일 때 다음 모듈로 진행하도록 설정하고, URL 일치 결과가 없을 때만 신규 경로를 통과시킵니다.",
+    "시나리오를 켜기 전에 수동 실행으로 Sheets 중복 확인, 행 추가, Discord 메시지를 검증합니다."
+  ],
+  "error_handling": {
+    "openai_or_source_error": "해당 후보 처리를 실패로 표시하고 Make 실행 로그에서 확인합니다. 확인되지 않은 후보를 신규로 등록하거나 알리지 않습니다.",
+    "google_sheets_error": "Discord 알림으로 진행하지 않습니다. 중복 확인 또는 행 저장이 보장되지 않는 경우 알림을 보류합니다.",
+    "discord_error": "Make 실행 로그에 실패를 남깁니다. Sheets에는 이미 저장된 상태이므로 재처리 전 중복 여부를 확인합니다."
+  }
+}
